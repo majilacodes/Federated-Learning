@@ -21,8 +21,11 @@ class FlowerClient(fl.client.NumPyClient):
         self.model = None
         self.X_train = None
         self.y_train = None
+        self.X_val = None
+        self.y_val = None
         self.feature_columns = None
         self.label_encoders = None
+        self.model_trained_this_round = False  # Track if model was trained in current round
         
         # Load data
         self.load_data()
@@ -46,11 +49,17 @@ class FlowerClient(fl.client.NumPyClient):
             
             # Prepare features
             X, y, feature_cols = prepare_features_for_training(df, self.label_encoders)
-            self.X_train = X.values
-            self.y_train = y.values
+            X_values = X.values
+            y_values = y.values
+            
+            # Split into train and validation sets (80/20 split)
+            from sklearn.model_selection import train_test_split
+            self.X_train, self.X_val, self.y_train, self.y_val = train_test_split(
+                X_values, y_values, test_size=0.2, random_state=42
+            )
             self.feature_columns = feature_cols
             
-            print(f"[Client {self.client_id}] Prepared {len(self.X_train)} samples for training")
+            print(f"[Client {self.client_id}] Prepared {len(self.X_train)} samples for training, {len(self.X_val)} for validation")
             
         except Exception as e:
             print(f"[Client {self.client_id}] Error loading data: {e}")
@@ -126,23 +135,33 @@ class FlowerClient(fl.client.NumPyClient):
         
         # Set parameters from server
         self.set_parameters(parameters)
+        self.model_trained_this_round = False
         
         # Train the model
         try:
             self.model.fit(
                 self.X_train,
                 self.y_train,
-                eval_set=[(self.X_train, self.y_train)],
+                eval_set=[(self.X_train, self.y_train), (self.X_val, self.y_val)],
                 verbose=False
             )
+            
+            # Mark model as trained for this round
+            self.model_trained_this_round = True
             
             # Calculate training metrics
             train_pred = self.model.predict(self.X_train)
             train_mae = np.mean(np.abs(train_pred - self.y_train))
             train_rmse = np.sqrt(np.mean((train_pred - self.y_train) ** 2))
             
+            # Also calculate validation metrics for comparison
+            val_pred = self.model.predict(self.X_val)
+            val_mae = np.mean(np.abs(val_pred - self.y_val))
+            val_rmse = np.sqrt(np.mean((val_pred - self.y_val) ** 2))
+            
             print(f"[Client {self.client_id}] Round {round_num}: Training complete")
-            print(f"[Client {self.client_id}] MAE: {train_mae:.2f}, RMSE: {train_rmse:.2f}")
+            print(f"[Client {self.client_id}] Train - MAE: {train_mae:.2f}, RMSE: {train_rmse:.2f}")
+            print(f"[Client {self.client_id}] Val   - MAE: {val_mae:.2f}, RMSE: {val_rmse:.2f}")
             
             # Return updated parameters
             updated_params = self.get_parameters(config)
@@ -150,6 +169,8 @@ class FlowerClient(fl.client.NumPyClient):
             return updated_params, len(self.X_train), {
                 "mae": float(train_mae),
                 "rmse": float(train_rmse),
+                "val_mae": float(val_mae),
+                "val_rmse": float(val_rmse),
                 "client_id": self.client_id
             }
         except Exception as e:
@@ -158,35 +179,45 @@ class FlowerClient(fl.client.NumPyClient):
             return self.get_parameters(config), len(self.X_train), {"error": str(e)}
     
     def evaluate(self, parameters: List[np.ndarray], config: Dict) -> Tuple[float, int, Dict]:
-        """Evaluate the model on local data"""
+        """Evaluate the model on local validation data"""
         round_num = config.get("round", 0)
         print(f"[Client {self.client_id}] Round {round_num}: Evaluating...")
         
-        # Set parameters
-        self.set_parameters(parameters)
+        # Check if model was already trained in fit() for this round
+        # If so, reuse it instead of retraining
+        if self.model_trained_this_round and (hasattr(self.model, 'booster_') and self.model.booster_ is not None):
+            # Model was trained in fit(), reuse it
+            print(f"[Client {self.client_id}] Using model trained in fit() for evaluation")
+        else:
+            # Model not trained yet, need to train it first
+            # This shouldn't happen if fit() was called first, but handle it gracefully
+            print(f"[Client {self.client_id}] Model not trained yet, training for evaluation...")
+            self.set_parameters(parameters)
+            self.model.fit(
+                self.X_train,
+                self.y_train,
+                verbose=False
+            )
+            self.model_trained_this_round = True
         
-        # Evaluate
+        # Evaluate on validation set
         try:
-            # Use a subset for evaluation if dataset is large
-            eval_size = min(1000, len(self.X_train))
-            indices = np.random.choice(len(self.X_train), eval_size, replace=False)
-            X_eval = self.X_train[indices]
-            y_eval = self.y_train[indices]
+            predictions = self.model.predict(self.X_val)
+            mae = np.mean(np.abs(predictions - self.y_val))
+            rmse = np.sqrt(np.mean((predictions - self.y_val) ** 2))
             
-            predictions = self.model.predict(X_eval)
-            mae = np.mean(np.abs(predictions - y_eval))
-            rmse = np.sqrt(np.mean((predictions - y_eval) ** 2))
+            print(f"[Client {self.client_id}] Evaluation (on validation set) - MAE: {mae:.2f}, RMSE: {rmse:.2f}")
             
-            print(f"[Client {self.client_id}] Evaluation - MAE: {mae:.2f}, RMSE: {rmse:.2f}")
-            
-            return float(rmse), len(X_eval), {
+            return float(rmse), len(self.X_val), {
                 "mae": float(mae),
                 "rmse": float(rmse),
                 "client_id": self.client_id
             }
         except Exception as e:
             print(f"[Client {self.client_id}] Error during evaluation: {e}")
-            return float('inf'), len(self.X_train), {"error": str(e)}
+            import traceback
+            traceback.print_exc()
+            return float('inf'), len(self.X_val), {"error": str(e)}
 
 def main():
     """Start the client"""
