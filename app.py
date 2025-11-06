@@ -1,7 +1,3 @@
-"""
-Flask API for Crop Price Prediction using XGBoost Model
-"""
-
 import pandas as pd
 import numpy as np
 import pickle

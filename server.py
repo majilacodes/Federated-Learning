@@ -1,8 +1,3 @@
-"""
-Federated Learning Server using Flower (flwr)
-Central server that aggregates model updates from clients
-Supports both local IP and ngrok tunneling
-"""
 import flwr as fl
 import pickle
 import numpy as np
@@ -69,8 +64,6 @@ class FedAvgStrategy(fl.server.strategy.FedAvg):
                 max_depth = default_max_depth
                 learning_rate = default_learning_rate
         
-        # Convert to the same format as client.get_parameters()
-        # This matches what clients return: [feature_importance, n_estimators, max_depth, learning_rate]
         params_list = []
         params_list.append(np.array(feature_importance, dtype=np.float32))
         params_list.append(np.array([n_estimators], dtype=np.float32))
@@ -124,9 +117,6 @@ class FedAvgStrategy(fl.server.strategy.FedAvg):
         else:
             aggregated_metrics = {}
         
-        # Convert aggregated parameters back to model
-        # Since XGBoost doesn't support direct weight averaging like neural networks,
-        # we'll use parameter averaging and create a new model
         self.round_num = rnd
         
         log_msg = f"Round {rnd} Aggregation Complete - {len(results)} clients, {total_samples} samples"
@@ -233,13 +223,10 @@ def start_ngrok_tunnel(port: int = 8080):
         return None
     
     try:
-        # Start ngrok tunnel for TCP (Flower uses gRPC which needs TCP)
-        # Note: ngrok.connect returns a NgrokTunnel object
+
         tunnel = ngrok.connect(port, "tcp")
         public_url = tunnel.public_url
         
-        # Extract host and port from ngrok URL
-        # Format: tcp://0.tcp.ngrok.io:12345
         if public_url.startswith("tcp://"):
             tcp_address = public_url.replace("tcp://", "")
         else:
