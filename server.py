@@ -9,12 +9,12 @@ import numpy as np
 from typing import List, Tuple, Dict, Optional
 import xgboost as xgb
 from model_utils import load_label_encoders, get_model_params, create_model_from_params
-from metrics_storage import metrics_storage
 import warnings
 import sys
 import argparse
 import os
 import time
+import socket
 warnings.filterwarnings('ignore')
 
 # Try to import ngrok
@@ -83,22 +83,18 @@ class FedAvgStrategy(fl.server.strategy.FedAvg):
     def initialize_parameters(self, client_manager: fl.server.ClientManager) -> Optional[fl.common.Parameters]:
         """Provide initial parameters instead of requesting from clients"""
         print("Providing initial parameters from global model")
-        metrics_storage.add_log("Initializing parameters from global model")
-        metrics_storage.set_start_time()
         return self._initial_parameters
     
     def aggregate_fit(self, rnd: int, results: List[Tuple[fl.server.client_proxy.ClientProxy, fl.common.FitRes]], 
                      failures: List[BaseException]) -> Optional[fl.common.Parameters]:
         """Aggregate model updates from clients"""
         if not results:
-            metrics_storage.add_log(f"Round {rnd}: No results to aggregate", "WARNING")
             return None
         
         # Aggregate weights from clients
         aggregated_params = super().aggregate_fit(rnd, results, failures)
         
         if aggregated_params is None:
-            metrics_storage.add_log(f"Round {rnd}: Aggregation returned None", "WARNING")
             return None
         
         # Collect client metrics
@@ -128,9 +124,6 @@ class FedAvgStrategy(fl.server.strategy.FedAvg):
         else:
             aggregated_metrics = {}
         
-        # Store metrics
-        metrics_storage.add_round_metrics(rnd, client_metrics, aggregated_metrics)
-        
         # Convert aggregated parameters back to model
         # Since XGBoost doesn't support direct weight averaging like neural networks,
         # we'll use parameter averaging and create a new model
@@ -138,7 +131,6 @@ class FedAvgStrategy(fl.server.strategy.FedAvg):
         
         log_msg = f"Round {rnd} Aggregation Complete - {len(results)} clients, {total_samples} samples"
         print(f"\n=== {log_msg} ===")
-        metrics_storage.add_log(log_msg)
         if aggregated_metrics:
             print(f"Average MAE: {aggregated_metrics['avg_mae']:.2f}, Average RMSE: {aggregated_metrics['avg_rmse']:.2f}")
         
@@ -167,12 +159,9 @@ class FedAvgStrategy(fl.server.strategy.FedAvg):
             })
         
         if eval_metrics:
-            metrics_storage.update_aggregated_metrics(rnd, {
-                "eval_avg_mae": round(sum(m["mae"] for m in eval_metrics) / len(eval_metrics), 2),
-                "eval_avg_rmse": round(sum(m["rmse"] for m in eval_metrics) / len(eval_metrics), 2),
-                "eval_loss": aggregated_loss
-            })
-            metrics_storage.add_log(f"Round {rnd} Evaluation - Average RMSE: {eval_metrics[0].get('rmse', 0):.2f}")
+            avg_mae = round(sum(m["mae"] for m in eval_metrics) / len(eval_metrics), 2)
+            avg_rmse = round(sum(m["rmse"] for m in eval_metrics) / len(eval_metrics), 2)
+            print(f"Round {rnd} Evaluation - Average MAE: {avg_mae:.2f}, Average RMSE: {avg_rmse:.2f}")
         
         return aggregated_loss
 
@@ -217,6 +206,25 @@ def save_global_model(model, feature_columns):
     with open('xgboost_model.pkl', 'wb') as f:
         pickle.dump(model_data, f)
     print("Global model saved")
+
+def get_local_ip():
+    """Get the local IP address of this machine"""
+    try:
+        # Connect to a remote address to determine local IP
+        # This doesn't actually send data, just determines the route
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0)
+        try:
+            # Try to connect to a non-routable address
+            s.connect(('10.254.254.254', 1))
+            ip = s.getsockname()[0]
+        except Exception:
+            ip = '127.0.0.1'
+        finally:
+            s.close()
+        return ip
+    except Exception:
+        return None
 
 def start_ngrok_tunnel(port: int = 8080):
     """Start ngrok tunnel for the server"""
@@ -310,38 +318,40 @@ def main():
         on_evaluate_config_fn=lambda rnd: {"round": rnd},
     )
     
-    # Clear metrics storage and set initial values
-    metrics_storage.clear()
-    metrics_storage.set_total_rounds(1)
-    metrics_storage.add_log("Federated Learning Server started")
-    metrics_storage.add_log(f"Waiting for clients to connect (min: 2)")
-    
     # Display connection information
     print(f"\nStarting Flower server on 0.0.0.0:{args.port}")
     if not args.use_ngrok or ngrok_tunnel is None:
-        print("\nLocal IP Connection:")
-        print("  Find your IP: ifconfig | grep 'inet ' | grep -v 127.0.0.1")
-        print(f"  Clients connect: python client1.py YOUR_IP:{args.port}")
+        local_ip = get_local_ip()
+        print("\n" + "="*60)
+        print("LOCAL NETWORK CONNECTION")
+        print("="*60)
+        if local_ip and local_ip != '127.0.0.1':
+            print(f"✓ Detected local IP: {local_ip}")
+            print(f"\nClients on the same WiFi should connect using:")
+            print(f"  python client1.py {local_ip}:{args.port}")
+            print(f"  python client2.py {local_ip}:{args.port}")
+        else:
+            print("⚠ Could not auto-detect IP address")
+            print("\nTo find your IP address manually:")
+            print("  macOS/Linux: ifconfig | grep 'inet ' | grep -v 127.0.0.1")
+            print("  Windows: ipconfig")
+            print(f"\nThen have clients connect: python client1.py YOUR_IP:{args.port}")
+        print("="*60)
     print("\nWaiting for clients to connect...")
     print("Server will aggregate updates from clients using Federated Averaging")
     print("\nPress Ctrl+C to stop the server\n")
     
     try:
-        metrics_storage.add_log(f"Starting Flower server on 0.0.0.0:{args.port}")
         fl.server.start_server(
             server_address=f"0.0.0.0:{args.port}",
             config=fl.server.ServerConfig(num_rounds=1),
             strategy=strategy,
         )
-        metrics_storage.set_end_time()
-        metrics_storage.add_log("Federated learning completed successfully")
+        print("Federated learning completed successfully")
     except KeyboardInterrupt:
         print("\n\nShutting down server...")
-        metrics_storage.set_end_time()
-        metrics_storage.add_log("Server stopped by user", "WARNING")
     except Exception as e:
-        metrics_storage.set_end_time()
-        metrics_storage.add_log(f"Server error: {str(e)}", "ERROR")
+        print(f"Server error: {str(e)}")
         raise
     finally:
         # Clean up ngrok tunnel
